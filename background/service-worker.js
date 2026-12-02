@@ -139,8 +139,90 @@ async function incrementStats(mediaType) {
   }
 }
 
+// Infer platform Referer origin for protected CDNs (TikTok, Instagram, Threads, YouTube, X)
+function inferRefererOrigin(url, explicitReferrer = '') {
+  if (explicitReferrer && explicitReferrer.startsWith('http')) {
+    try {
+      return new URL(explicitReferrer).origin + '/';
+    } catch {}
+  }
+  try {
+    const h = new URL(url).hostname.toLowerCase();
+    if (h.includes('tiktok') || h.includes('byteoversea') || h.includes('musical.ly') || h.includes('ibyteimg')) {
+      return 'https://www.tiktok.com/';
+    }
+    if (h.includes('cdninstagram') || h.includes('fbcdn')) {
+      return 'https://www.instagram.com/';
+    }
+    if (h.includes('googlevideo') || h.includes('ytimg')) {
+      return 'https://www.youtube.com/';
+    }
+    if (h.includes('twimg.com')) {
+      return 'https://x.com/';
+    }
+  } catch {}
+  return '';
+}
+
+// Temporarily inject Referer / Origin header via DNR session rules for protected CDN downloads
+let nextRuleId = 10000;
+async function withTempRefererRule(url, referrerOrigin, fn) {
+  if (!referrerOrigin || !chrome.declarativeNetRequest?.updateSessionRules) {
+    return fn();
+  }
+
+  let hostFilter = '';
+  try {
+    hostFilter = new URL(url).hostname;
+  } catch {
+    return fn();
+  }
+
+  const ruleId = nextRuleId++;
+  if (nextRuleId > 99000) nextRuleId = 10000;
+
+  try {
+    await chrome.declarativeNetRequest.updateSessionRules({
+      addRules: [
+        {
+          id: ruleId,
+          priority: 1,
+          action: {
+            type: 'modifyHeaders',
+            requestHeaders: [
+              { header: 'Referer', operation: 'set', value: referrerOrigin },
+              { header: 'Origin', operation: 'set', value: referrerOrigin.replace(/\/$/, '') }
+            ]
+          },
+          condition: {
+            urlFilter: `||${hostFilter}/`,
+            resourceTypes: ['other', 'xmlhttprequest']
+          }
+        }
+      ],
+      removeRuleIds: [ruleId]
+    });
+  } catch (err) {
+    console.warn('DNR rule setup skipped:', err);
+    return fn();
+  }
+
+  const cleanup = () => {
+    chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] }).catch(() => {});
+  };
+
+  try {
+    const res = await fn();
+    setTimeout(cleanup, 60000);
+    return res;
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+}
+
 // Perform download
-async function handleDownload({ url, filename, mediaType = 'image', pageTitle = '', saveAs = false }) {
+async function handleDownload({ url, filename, mediaType = 'image', pageTitle = '', saveAs = false, referrerUrl = '' }) {
   if (!url) {
     throw new Error('Không có URL hợp lệ để tải xuống.');
   }
@@ -150,8 +232,9 @@ async function handleDownload({ url, filename, mediaType = 'image', pageTitle = 
   }
 
   const cleanFilename = filename ? sanitizeFilename(filename) : generateSmartFilename(url, mediaType, pageTitle);
+  const refererOrigin = inferRefererOrigin(url, referrerUrl);
 
-  return new Promise((resolve, reject) => {
+  return withTempRefererRule(url, refererOrigin, () => new Promise((resolve, reject) => {
     chrome.downloads.download({
       url: url,
       filename: cleanFilename,
@@ -168,7 +251,7 @@ async function handleDownload({ url, filename, mediaType = 'image', pageTitle = 
         resolve({ downloadId, filename: cleanFilename });
       }
     });
-  });
+  }));
 }
 
 // Listen for messages from content scripts or popup
@@ -183,7 +266,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           filename: message.filename,
           mediaType: message.mediaType || 'image',
           pageTitle: message.pageTitle || sender.tab?.title || '',
-          saveAs: saveAs
+          saveAs: saveAs,
+          referrerUrl: message.referrerUrl || sender.tab?.url || ''
         });
         sendResponse({ success: true, ...result });
       } catch (err) {

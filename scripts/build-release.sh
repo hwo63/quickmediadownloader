@@ -53,6 +53,7 @@ python3 -m json.tool manifest.json > /dev/null
 if command -v node >/dev/null 2>&1; then
   node --check content/content.js
   node --check content/x-interceptor.js
+  node --check content/social-interceptor.js
   node --check background/service-worker.js
   node --check popup/popup.js
   echo "Syntax check passed."

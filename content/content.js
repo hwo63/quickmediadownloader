@@ -15,8 +15,14 @@
   window.__QM_DOWNLOADER_INJECTED__ = true;
 
   // Platform checks
-  const isTwitter = window.location.hostname.includes('x.com') || window.location.hostname.includes('twitter.com');
-  const isYouTube = window.location.hostname.includes('youtube.com');
+  const hostname = window.location.hostname;
+  const isTwitter = hostname.includes('x.com') || hostname.includes('twitter.com');
+  const isYouTube = hostname.includes('youtube.com');
+  const isTikTok = hostname.includes('tiktok.com');
+  const isInstagram = hostname.includes('instagram.com');
+  const isThreads = hostname.includes('threads.net') || hostname.includes('threads.com');
+  const isMeta = isInstagram || isThreads;
+  const isSocialPlatform = isTikTok || isMeta || isYouTube;
 
   // Fallback injection of x-interceptor if on Twitter/X
   if (isTwitter && !window.__QM_X_INTERCEPTOR_INSTALLED__) {
@@ -30,10 +36,52 @@
     }
   }
 
+  // Fallback injection of social-interceptor on TikTok, Instagram, Threads, YouTube
+  if (isSocialPlatform && !window.__QM_SOCIAL_INTERCEPTOR_INSTALLED__) {
+    try {
+      const s = document.createElement('script');
+      s.src = chrome.runtime.getURL('content/social-interceptor.js');
+      s.onload = () => s.remove();
+      (document.head || document.documentElement).appendChild(s);
+    } catch (e) {
+      console.warn('Social-interceptor dynamic injection error:', e);
+    }
+  }
+
   // Twitter video cache
   const twitterVideos = new Map(); // tweetId -> { tweetId, text, variants, poster }
 
-  // Listen to messages from x-interceptor.js
+  // Multi-platform media cache (TikTok no-watermark, Instagram, Threads, YouTube)
+  const socialMediaCache = new Map(); // id / code / posterKey -> { platform, id, code, variants, images, poster, title, noWatermark }
+
+  function getUrlBasename(url) {
+    if (!url || typeof url !== 'string') return '';
+    try {
+      const u = new URL(url);
+      const parts = u.pathname.split('/').filter(Boolean);
+      return parts.length ? parts[parts.length - 1] : '';
+    } catch {
+      return '';
+    }
+  }
+
+  function cacheSocialRecord(record) {
+    if (!record) return;
+    if (record.id) socialMediaCache.set(String(record.id), record);
+    if (record.code) socialMediaCache.set(String(record.code), record);
+    if (record.poster) {
+      const pk = getUrlBasename(record.poster);
+      if (pk && pk.length > 8) socialMediaCache.set(`poster:${pk}`, record);
+    }
+    if (Array.isArray(record.images)) {
+      for (const imgUrl of record.images) {
+        const ik = getUrlBasename(imgUrl);
+        if (ik && ik.length > 8) socialMediaCache.set(`img:${ik}`, record);
+      }
+    }
+  }
+
+  // Listen to messages from x-interceptor.js and social-interceptor.js
   window.addEventListener('message', (e) => {
     if (e.source !== window || !e.data) return;
     if (e.data.type === 'QM_TWITTER_VIDEO_DATA' && e.data.data) {
@@ -54,6 +102,31 @@
               info.cachedFilename = `x_${matchId || 'video'}_${formatVariantLabel(best)}.mp4`;
               updateVideoBadgeLabel(mediaEl, info.badgeEl);
             }
+          }
+        }
+      });
+    }
+
+    if (e.data.type === 'QM_SOCIAL_MEDIA_DATA' && e.data.data) {
+      const rec = e.data.data;
+      cacheSocialRecord(rec);
+
+      activeBadges.forEach((info, mediaEl) => {
+        if (info.type === 'video') {
+          const matched = findSocialRecordForMedia(mediaEl, info);
+          if (matched && matched.variants && matched.variants.length > 0) {
+            const best = matched.variants[0];
+            info.cachedUrl = best.url;
+            info.socialRecord = matched;
+            info.cachedFilename = buildSocialVideoFilename(matched, best);
+            updateVideoBadgeLabel(mediaEl, info.badgeEl);
+          } else if (isYouTube && rec.platform === 'youtube') {
+            info.socialRecord = rec;
+            if (rec.variants && rec.variants.length > 0) {
+              info.cachedUrl = rec.variants[0].url;
+              info.cachedFilename = buildSocialVideoFilename(rec, rec.variants[0]);
+            }
+            updateVideoBadgeLabel(mediaEl, info.badgeEl);
           }
         }
       });
@@ -196,6 +269,118 @@
     const match = window.location.pathname.match(/\/shorts\/([a-zA-Z0-9_-]+)/);
     if (match && match[1]) return match[1];
     return null;
+  }
+
+  // Helper to extract TikTok video/photo ID from DOM or URL
+  function findTikTokVideoId(el) {
+    if (el) {
+      const wrap = el.closest('[id^="xgwrapper-"]');
+      if (wrap && wrap.id) {
+        const m = wrap.id.match(/xgwrapper-\d+-(\d+)/);
+        if (m && m[1]) return m[1];
+      }
+      const container = el.closest('[data-e2e="recommend-list-item-container"], [data-e2e="user-post-item"], [data-e2e="detail-video"], [data-e2e="feed-video"], article') || el.parentElement;
+      if (container) {
+        const link = container.querySelector('a[href*="/video/"], a[href*="/photo/"]');
+        if (link && link.href) {
+          const m = link.href.match(/\/(?:video|photo)\/(\d+)/);
+          if (m && m[1]) return m[1];
+        }
+      }
+    }
+    const pageMatch = window.location.pathname.match(/\/(?:video|photo)\/(\d+)/);
+    return pageMatch ? pageMatch[1] : null;
+  }
+
+  // Helper to extract Instagram / Threads shortcode from DOM or URL
+  function findMetaPostCode(el) {
+    if (el) {
+      const container = el.closest('article, [role="dialog"], [role="presentation"], [data-pressable-container="true"]');
+      if (container) {
+        const links = container.querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/reels/"], a[href*="/post/"]');
+        for (const link of links) {
+          const m = link.href.match(/\/(?:p|reel|reels|post)\/([A-Za-z0-9_-]+)/);
+          if (m && m[1]) return m[1];
+        }
+      }
+    }
+    const pageMatch = window.location.pathname.match(/\/(?:p|reel|reels|post)\/([A-Za-z0-9_-]+)/);
+    return pageMatch ? pageMatch[1] : null;
+  }
+
+  // Find poster URL or img URL near a video (used to match Meta CDN video records)
+  function findMediaPosterUrl(el) {
+    if (!el) return '';
+    if (el instanceof HTMLVideoElement && el.poster) return el.poster;
+    if (el instanceof HTMLImageElement) return el.currentSrc || el.src || '';
+    const container = el.closest('[role="presentation"], article, [data-e2e="feed-video"], [data-e2e="detail-video"]') || el.parentElement;
+    if (container) {
+      const img = container.querySelector('img');
+      if (img) return img.currentSrc || img.src || '';
+    }
+    return '';
+  }
+
+  // Look up cached multi-platform record for a given media element
+  function findSocialRecordForMedia(mediaEl, badgeInfo = null) {
+    if (badgeInfo?.socialRecord) return badgeInfo.socialRecord;
+    if (isTikTok) {
+      const tid = badgeInfo?.socialId || findTikTokVideoId(mediaEl);
+      if (tid && socialMediaCache.has(String(tid))) return socialMediaCache.get(String(tid));
+    }
+    if (isMeta) {
+      const code = badgeInfo?.socialCode || findMetaPostCode(mediaEl);
+      if (code && socialMediaCache.has(String(code))) return socialMediaCache.get(String(code));
+      const posterUrl = findMediaPosterUrl(mediaEl);
+      if (posterUrl) {
+        const pk = getUrlBasename(posterUrl);
+        if (pk) {
+          if (socialMediaCache.has(`poster:${pk}`)) return socialMediaCache.get(`poster:${pk}`);
+          if (socialMediaCache.has(`img:${pk}`)) return socialMediaCache.get(`img:${pk}`);
+        }
+      }
+    }
+    if (isYouTube) {
+      const yid = getYouTubeVideoId();
+      if (yid && socialMediaCache.has(String(yid))) return socialMediaCache.get(String(yid));
+    }
+    return null;
+  }
+
+  function buildSocialVideoFilename(record, variant) {
+    const prefix = record.platform || 'video';
+    const idPart = record.code || record.id || 'media';
+    const resPart = variant?.label || 'HD';
+    const wmSuffix = record.platform === 'tiktok' ? '_no_wm' : '';
+    return `${prefix}_${idPart}_${resPart}${wmSuffix}.mp4`;
+  }
+
+  // Query social-interceptor.js in MAIN world and wait briefly for response
+  function requestSocialMedia(payload, timeoutMs = 2200) {
+    return new Promise((resolve) => {
+      const requestId = `qm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      let timer = null;
+      const handler = (e) => {
+        if (e.source !== window || e.data?.type !== 'QM_SOCIAL_MEDIA_DATA') return;
+        const rec = e.data.data;
+        if (!rec) return;
+        const matchesReq = e.data.requestId === requestId;
+        const matchesId = payload.id && String(rec.id) === String(payload.id);
+        const matchesCode = payload.code && String(rec.code) === String(payload.code);
+        if (matchesReq || matchesId || matchesCode) {
+          window.removeEventListener('message', handler);
+          clearTimeout(timer);
+          cacheSocialRecord(rec);
+          resolve(rec);
+        }
+      };
+      window.addEventListener('message', handler);
+      window.postMessage({ type: 'QM_REQUEST_SOCIAL_MEDIA', requestId, ...payload }, '*');
+      timer = setTimeout(() => {
+        window.removeEventListener('message', handler);
+        resolve(null);
+      }, timeoutMs);
+    });
   }
 
   // Check if media element is occluded by an active modal, dialog, lightbox, or full-screen popup
@@ -653,6 +838,10 @@
     const videoSelectors = [
       '[data-testid="videoComponent"]',
       '[data-testid="videoPlayer"]',
+      '[data-e2e="feed-video"]',
+      '[data-e2e="detail-video"]',
+      '[id^="xgwrapper-"]',
+      'xg-video-container',
       '.html5-video-player',
       '#movie_player',
       'ytd-player',
@@ -669,16 +858,7 @@
       return true;
     }
 
-    // 4. Check if immediate parent hierarchy (up to 4 levels) contains a <video> element
-    let p = el.parentElement;
-    for (let i = 0; i < 4 && p && p !== document.body && p !== document.documentElement; i++) {
-      if (p.querySelector('video')) {
-        return true;
-      }
-      p = p.parentElement;
-    }
-
-    // 5. Geometry overlap with any active <video> element on the page
+    // 4. Geometry overlap with any <video> element on the page (catches video posters cleanly without breaking mixed carousels on Instagram/Threads/X)
     if (el.getBoundingClientRect) {
       const imgRect = el.getBoundingClientRect();
       if (imgRect.width > 20 && imgRect.height > 20) {
@@ -690,7 +870,7 @@
             const yOverlap = Math.max(0, Math.min(imgRect.bottom, vRect.bottom) - Math.max(imgRect.top, vRect.top));
             const overlapArea = xOverlap * yOverlap;
             const imgArea = imgRect.width * imgRect.height;
-            if (imgArea > 0 && (overlapArea / imgArea > 0.4)) {
+            if (imgArea > 0 && (overlapArea / imgArea > 0.3)) {
               return true;
             }
           }
@@ -793,6 +973,32 @@
         }
       } catch (e) {}
       return src.replace(/name=\w+/, 'name=orig');
+    }
+
+    // Instagram & Threads: prefer original candidate captured from GraphQL / Relay
+    if (isMeta && src) {
+      const ik = getUrlBasename(src);
+      const cached = (ik && (socialMediaCache.get(`img:${ik}`) || socialMediaCache.get(`poster:${ik}`))) || findSocialRecordForMedia(el);
+      if (cached && Array.isArray(cached.images) && cached.images.length > 0 && cached.images[0]) {
+        return cached.images[0];
+      }
+    }
+
+    // TikTok: prefer original unwatermarked photo from imagePost if available
+    if (isTikTok && src) {
+      const tid = findTikTokVideoId(el);
+      const cached = tid ? socialMediaCache.get(String(tid)) : null;
+      if (cached && Array.isArray(cached.images) && cached.images.length > 0) {
+        const idx = Array.from(el.closest('[class*="DivPhoto"], .swiper-wrapper, ul')?.querySelectorAll('img') || []).indexOf(targetImg);
+        if (idx >= 0 && cached.images[idx]) return cached.images[idx];
+      }
+    }
+
+    // YouTube: upgrade Googleusercontent avatars / community post images to original resolution (=s0)
+    if (isYouTube && src) {
+      if ((src.includes('yt3.ggpht.com') || src.includes('lh3.googleusercontent.com')) && /=s\d+/.test(src)) {
+        return src.replace(/=s\d+[^?#]*/, '=s0');
+      }
     }
 
     if (targetImg) {
@@ -905,9 +1111,13 @@
     let pageTitle = document.title;
     if (isTwitter) {
       const tweetId = badgeInfo.tweetId || findTweetId(mediaEl);
-      if (tweetId) {
-        pageTitle = `x_${tweetId}`;
-      }
+      if (tweetId) pageTitle = `x_${tweetId}`;
+    } else if (isTikTok) {
+      const tid = badgeInfo.socialId || findTikTokVideoId(mediaEl);
+      if (tid) pageTitle = `tiktok_${tid}`;
+    } else if (isMeta) {
+      const code = badgeInfo.socialCode || findMetaPostCode(mediaEl);
+      if (code) pageTitle = `${isThreads ? 'threads' : 'ig'}_${code}`;
     }
 
     try {
@@ -915,7 +1125,8 @@
         type: 'DOWNLOAD_MEDIA',
         url: url,
         mediaType: 'image',
-        pageTitle: pageTitle
+        pageTitle: pageTitle,
+        referrerUrl: window.location.href
       });
 
       if (response && response.success) {
@@ -951,7 +1162,7 @@
 
     const originalText = badgeInfo.labelEl.textContent;
 
-    // Special Handling for X.com (Twitter)
+    // 1. Special Handling for X.com (Twitter)
     if (isTwitter && (!videoUrl || videoUrl.startsWith('blob:'))) {
       const tweetId = badgeInfo.tweetId || findTweetId(video);
       let info = tweetId ? twitterVideos.get(tweetId) : null;
@@ -991,6 +1202,28 @@
       }
     }
 
+    // 2. Special Handling for TikTok (No Watermark), Instagram & Threads
+    if ((isTikTok || isMeta) && (!videoUrl || videoUrl.startsWith('blob:'))) {
+      let rec = findSocialRecordForMedia(video, badgeInfo);
+      if (!rec || !rec.variants || rec.variants.length === 0) {
+        badgeInfo.labelEl.textContent = '...';
+        const payload = isTikTok
+          ? { platform: 'tiktok', id: badgeInfo.socialId || findTikTokVideoId(video) }
+          : { platform: isThreads ? 'threads' : 'instagram', code: badgeInfo.socialCode || findMetaPostCode(video), posterUrl: findMediaPosterUrl(video) };
+        rec = await requestSocialMedia(payload, 2500);
+      }
+
+      if (rec && rec.variants && rec.variants.length > 0) {
+        const best = rec.variants[0];
+        videoUrl = best.url;
+        badgeInfo.cachedUrl = videoUrl;
+        badgeInfo.socialRecord = rec;
+        targetFilename = buildSocialVideoFilename(rec, best);
+        badgeInfo.cachedFilename = targetFilename;
+        badgeInfo.labelEl.textContent = best.label || originalText;
+      }
+    }
+
     if (!videoUrl || videoUrl.startsWith('blob:')) {
       const sources = extractVideoSources(video);
       const validSource = sources.find(s => s.url && !s.url.startsWith('blob:'));
@@ -1005,6 +1238,10 @@
       badgeInfo.isDownloading = false;
       if (isTwitter) {
         showToast('Không tìm thấy link MP4 của video này trên X.', 'error', 3500);
+      } else if (isTikTok) {
+        showToast('Chưa lấy được link TikTok không logo. Hãy thử tải lại trang hoặc phát video trước.', 'error', 4000);
+      } else if (isMeta) {
+        showToast(`Chưa lấy được link MP4 gốc từ ${isThreads ? 'Threads' : 'Instagram'}. Hãy phát video hoặc mở chi tiết bài viết.`, 'error', 4000);
       } else {
         showToast('⚠️ Video này phát dạng luồng MediaSource/HLS, không hỗ trợ tải trực tiếp.', 'error', 4000);
       }
@@ -1017,13 +1254,16 @@
       const response = await chrome.runtime.sendMessage({
         type: 'DOWNLOAD_MEDIA',
         url: videoUrl,
+        filename: targetFilename || undefined,
         mediaType: 'video',
-        pageTitle: targetFilename || document.title
+        pageTitle: targetFilename || document.title,
+        referrerUrl: window.location.href
       });
 
       if (response && response.success) {
         badgeInfo.labelEl.textContent = '✓';
-        showToast(`Đang tải video: ${response.filename || 'video.mp4'}`, 'success');
+        const suffix = isTikTok ? ' (không watermark)' : '';
+        showToast(`Đang tải video${suffix}: ${response.filename || 'video.mp4'}`, 'success');
       } else {
         throw new Error(response?.error || 'Tải video thất bại.');
       }
@@ -1038,7 +1278,7 @@
   }
 
   // YouTube Smart Dropdown
-  function toggleYouTubeDropdown(video, badgeInfo) {
+  async function toggleYouTubeDropdown(video, badgeInfo) {
     const dropdown = badgeInfo.dropdownEl;
     if (!dropdown) return;
 
@@ -1052,20 +1292,44 @@
     const videoId = getYouTubeVideoId();
     const cleanUrl = videoId ? `https://www.youtube.com/watch?v=${videoId}` : window.location.href;
 
-    // Option 1: Open Fast High-Quality Converter (Cobalt / Y2Mate)
+    let ytRecord = findSocialRecordForMedia(video, badgeInfo);
+    if (!ytRecord && videoId) {
+      ytRecord = await requestSocialMedia({ platform: 'youtube', id: videoId }, 900);
+    }
+
+    // Direct MP4 options (muxed video+audio streams when unencrypted by YouTube)
+    if (ytRecord && Array.isArray(ytRecord.variants) && ytRecord.variants.length > 0) {
+      ytRecord.variants.forEach((v) => {
+        const directItem = document.createElement('div');
+        directItem.className = 'qm-dropdown-item';
+        directItem.innerHTML = `<span>⬇️</span><span>Tải trực tiếp ${v.label} (MP4)</span>`;
+        directItem.addEventListener('click', (e) => {
+          e.stopPropagation();
+          dropdown.classList.remove('qm-open');
+          activeDropdown = null;
+          handleVideoDownload(video, badgeInfo, v.url, `youtube_${videoId || 'video'}_${v.label}.mp4`);
+        });
+        dropdown.appendChild(directItem);
+      });
+    }
+
+    // Option: Open Cobalt for Full HD / 4K muxing (auto-copies link to clipboard)
     const dlItem = document.createElement('div');
     dlItem.className = 'qm-dropdown-item';
-    dlItem.innerHTML = `<span>⚡</span><span>Tải Full HD 1080p có tiếng</span>`;
+    dlItem.innerHTML = `<span>⚡</span><span>Tải Full HD / 4K (Cobalt)</span>`;
     dlItem.addEventListener('click', (e) => {
       e.stopPropagation();
       dropdown.classList.remove('qm-open');
       activeDropdown = null;
+      if (navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(cleanUrl).catch(() => {});
+      }
       window.open(`https://cobalt.tools/`, '_blank');
-      showToast('Đã mở trang tải Full HD! Dán link video vào để tải.', 'success', 4000);
+      showToast('Đã sao chép link & mở Cobalt! Chỉ cần dán (Ctrl/Cmd+V) để tải 1080p/4K.', 'success', 4500);
     });
     dropdown.appendChild(dlItem);
 
-    // Option 2: Download HD/4K Thumbnail
+    // Option: Download HD/4K Thumbnail
     if (videoId) {
       const thumbItem = document.createElement('div');
       thumbItem.className = 'qm-dropdown-item';
@@ -1079,8 +1343,10 @@
           await chrome.runtime.sendMessage({
             type: 'DOWNLOAD_MEDIA',
             url: thumbUrl,
+            filename: `yt_thumb_${videoId}.jpg`,
             mediaType: 'image',
-            pageTitle: `yt_thumb_${videoId}`
+            pageTitle: `yt_thumb_${videoId}`,
+            referrerUrl: window.location.href
           });
           showToast('Đang tải ảnh bìa YouTube!', 'success');
         } catch (err) {
@@ -1090,7 +1356,7 @@
       dropdown.appendChild(thumbItem);
     }
 
-    // Option 3: Copy Link
+    // Option: Copy Link
     const copyItem = document.createElement('div');
     copyItem.className = 'qm-dropdown-item';
     copyItem.innerHTML = `<span>📋</span><span>Sao chép link video</span>`;
@@ -1108,7 +1374,7 @@
     activeDropdown = dropdown;
   }
 
-  // Toggle Regular Video Dropdown (X.com or native HTML5 video)
+  // Toggle Regular Video Dropdown (X.com, TikTok, Instagram, Threads, or native HTML5 video)
   function toggleVideoDropdown(video, badgeInfo) {
     if (isYouTube) {
       toggleYouTubeDropdown(video, badgeInfo);
@@ -1128,6 +1394,7 @@
 
     const tweetId = isTwitter ? (badgeInfo.tweetId || findTweetId(video)) : null;
     const tweetInfo = tweetId ? twitterVideos.get(tweetId) : null;
+    const socialRec = (isTikTok || isMeta) ? findSocialRecordForMedia(video, badgeInfo) : null;
 
     if (isTwitter && tweetInfo && tweetInfo.variants && tweetInfo.variants.length > 0) {
       tweetInfo.variants.forEach((v) => {
@@ -1140,6 +1407,20 @@
           dropdown.classList.remove('qm-open');
           activeDropdown = null;
           handleVideoDownload(video, badgeInfo, v.url, `x_${tweetId}_${label}.mp4`);
+        });
+        dropdown.appendChild(item);
+      });
+    } else if ((isTikTok || isMeta) && socialRec && socialRec.variants && socialRec.variants.length > 0) {
+      socialRec.variants.forEach((v) => {
+        const item = document.createElement('div');
+        item.className = 'qm-dropdown-item';
+        const extra = isTikTok ? ' Không logo' : '';
+        item.innerHTML = `<span>⚡</span><span>${v.label}${extra} (MP4)</span>`;
+        item.addEventListener('click', (e) => {
+          e.stopPropagation();
+          dropdown.classList.remove('qm-open');
+          activeDropdown = null;
+          handleVideoDownload(video, badgeInfo, v.url, buildSocialVideoFilename(socialRec, v));
         });
         dropdown.appendChild(item);
       });
@@ -1165,7 +1446,7 @@
     dropdown.appendChild(divider);
 
     // Poster download option
-    const posterUrl = video.poster || (tweetInfo && tweetInfo.poster);
+    const posterUrl = video.poster || (tweetInfo && tweetInfo.poster) || (socialRec && socialRec.poster);
     if (posterUrl) {
       const posterItem = document.createElement('div');
       posterItem.className = 'qm-dropdown-item';
@@ -1179,7 +1460,8 @@
             type: 'DOWNLOAD_MEDIA',
             url: posterUrl,
             mediaType: 'image',
-            pageTitle: document.title + ' Poster'
+            pageTitle: document.title + ' Poster',
+            referrerUrl: window.location.href
           });
           showToast('Đã tải ảnh bìa video!', 'success');
         } catch (err) {
@@ -1214,6 +1496,17 @@
         const label = formatVariantLabel(info.variants[0]) || 'MP4';
         labelEl.textContent = label;
         badgeEl.title = `Tải video X (${label})`;
+        return;
+      }
+    }
+
+    if (isTikTok || isMeta || isYouTube) {
+      const rec = findSocialRecordForMedia(video, activeBadges.get(video));
+      if (rec && rec.variants && rec.variants.length > 0) {
+        const label = rec.variants[0].label || 'HD';
+        labelEl.textContent = label;
+        const wmHint = isTikTok ? ' Không watermark' : '';
+        badgeEl.title = `Tải video (${label}${wmHint})`;
         return;
       }
     }
@@ -1389,9 +1682,9 @@
     video.addEventListener('mouseleave', () => hideHoveredBadge(180), { passive: true });
 
     // Video wrapper container hover listener for all video players across the web
-    // (Video.js, Plyr, JWPlayer, YouTube, Twitter, TikTok, Facebook, Reddit, native player wrappers)
+    // (Video.js, Plyr, JWPlayer, YouTube, Twitter, TikTok, Instagram, Threads, Facebook, Reddit)
     const playerWrapper = video.closest(
-      '[data-testid="videoComponent"], [data-testid="videoPlayer"], .video-player, .html5-video-player, #movie_player, .video-js, .plyr, .jwplayer, [data-player], .video-container, [class*="player"], [class*="video"], figure, article'
+      '[data-testid="videoComponent"], [data-testid="videoPlayer"], [data-e2e="feed-video"], [data-e2e="detail-video"], [id^="xgwrapper-"], xg-video-container, [role="presentation"], .video-player, .html5-video-player, #movie_player, .video-js, .plyr, .jwplayer, [data-player], .video-container, [class*="player"], [class*="video"], figure, article'
     );
     if (playerWrapper && playerWrapper !== video) {
       playerWrapper.addEventListener('mouseenter', () => showBadgeFor(video), { passive: true });
@@ -1426,6 +1719,26 @@
 
     // A. Image: extract highest resolution image URL and dimensions
     if (badgeInfo.type === 'image') {
+      if (isMeta) {
+        badgeInfo.socialCode = findMetaPostCode(mediaEl);
+        const posterUrl = findMediaPosterUrl(mediaEl);
+        window.postMessage({
+          type: 'QM_REQUEST_SOCIAL_MEDIA',
+          platform: isThreads ? 'threads' : 'instagram',
+          code: badgeInfo.socialCode,
+          posterUrl
+        }, '*');
+      } else if (isTikTok) {
+        badgeInfo.socialId = findTikTokVideoId(mediaEl);
+        if (badgeInfo.socialId) {
+          window.postMessage({
+            type: 'QM_REQUEST_SOCIAL_MEDIA',
+            platform: 'tiktok',
+            id: badgeInfo.socialId
+          }, '*');
+        }
+      }
+
       const imgUrl = extractBestImageUrl(mediaEl);
       if (imgUrl) {
         badgeInfo.cachedUrl = imgUrl;
@@ -1437,8 +1750,16 @@
     // B. Video: extract MP4 variants or sources
     if (badgeInfo.type === 'video') {
       if (isYouTube) {
+        const yid = getYouTubeVideoId();
+        if (yid) {
+          badgeInfo.socialId = yid;
+          window.postMessage({ type: 'QM_REQUEST_SOCIAL_MEDIA', platform: 'youtube', id: yid }, '*');
+        }
+        updateVideoBadgeLabel(mediaEl, badgeInfo.badgeEl);
         const labelEl = badgeInfo.badgeEl.querySelector('.qm-badge-text');
-        if (labelEl) labelEl.textContent = '1080p';
+        if (labelEl && (!labelEl.textContent || labelEl.textContent === 'Video')) {
+          labelEl.textContent = '1080p';
+        }
         return;
       }
 
@@ -1457,6 +1778,46 @@
         }
         // Send request to main-world interceptor immediately upon hover!
         window.postMessage({ type: 'QM_REQUEST_TWEET_MEDIA', tweetId: tweetId || badgeInfo.tweetId }, '*');
+        return;
+      }
+
+      if (isTikTok) {
+        const tid = findTikTokVideoId(mediaEl);
+        if (tid) badgeInfo.socialId = tid;
+        const cached = findSocialRecordForMedia(mediaEl, badgeInfo);
+        if (cached && cached.variants && cached.variants.length > 0) {
+          const best = cached.variants[0];
+          badgeInfo.socialRecord = cached;
+          badgeInfo.cachedUrl = best.url;
+          badgeInfo.cachedFilename = buildSocialVideoFilename(cached, best);
+          updateVideoBadgeLabel(mediaEl, badgeInfo.badgeEl);
+          return;
+        }
+        window.postMessage({ type: 'QM_REQUEST_SOCIAL_MEDIA', platform: 'tiktok', id: tid }, '*');
+        updateVideoBadgeLabel(mediaEl, badgeInfo.badgeEl);
+        return;
+      }
+
+      if (isMeta) {
+        const code = findMetaPostCode(mediaEl);
+        const posterUrl = findMediaPosterUrl(mediaEl);
+        if (code) badgeInfo.socialCode = code;
+        const cached = findSocialRecordForMedia(mediaEl, badgeInfo);
+        if (cached && cached.variants && cached.variants.length > 0) {
+          const best = cached.variants[0];
+          badgeInfo.socialRecord = cached;
+          badgeInfo.cachedUrl = best.url;
+          badgeInfo.cachedFilename = buildSocialVideoFilename(cached, best);
+          updateVideoBadgeLabel(mediaEl, badgeInfo.badgeEl);
+          return;
+        }
+        window.postMessage({
+          type: 'QM_REQUEST_SOCIAL_MEDIA',
+          platform: isThreads ? 'threads' : 'instagram',
+          code,
+          posterUrl
+        }, '*');
+        updateVideoBadgeLabel(mediaEl, badgeInfo.badgeEl);
         return;
       }
 
@@ -1831,29 +2192,38 @@
             const parentVid = target.closest('video');
             if (parentVid && activeBadges.has(parentVid)) found = parentVid;
 
-            // Check if target is inside a video player wrapper or overlay (Video.js, Plyr, JWPlayer, etc.)
+            // Check if target is inside a video player wrapper or overlay (Video.js, Plyr, JWPlayer, TikTok, Instagram, Threads)
             if (!found) {
               const playerWrap = target.closest(
-                '[data-player], .video-player, .html5-video-player, #movie_player, .video-js, .plyr, .jwplayer, .video-container, [class*="player"], [class*="video"], figure, article'
+                '[data-player], [data-e2e="feed-video"], [data-e2e="detail-video"], [id^="xgwrapper-"], xg-video-container, .video-player, .html5-video-player, #movie_player, .video-js, .plyr, .jwplayer, .video-container, [class*="player"], [class*="video"], figure, article'
               );
               if (playerWrap) {
                 const vid = playerWrap.querySelector('video');
                 if (vid && activeBadges.has(vid)) {
-                  found = vid;
+                  const vr = vid.getBoundingClientRect();
+                  if (e.clientX >= vr.left && e.clientX <= vr.right && e.clientY >= vr.top && e.clientY <= vr.bottom) {
+                    found = vid;
+                  }
                 }
               }
             }
 
-            // Check immediate parent hierarchy (up to 4 levels) for any sibling/child video
+            // Check immediate parent hierarchy (up to 4 levels) for any sibling/child video or image directly under cursor
             if (!found) {
               let p = target;
               for (let i = 0; i < 4 && p && p !== document.body && p !== document.documentElement; i++) {
                 if (p.querySelector) {
-                  const vid = p.querySelector('video');
-                  if (vid && activeBadges.has(vid)) {
-                    found = vid;
-                    break;
+                  const candidates = p.querySelectorAll('video, img');
+                  for (const cand of candidates) {
+                    if (activeBadges.has(cand) && isMediaActuallyVisible(cand)) {
+                      const cr = cand.getBoundingClientRect();
+                      if (e.clientX >= cr.left && e.clientX <= cr.right && e.clientY >= cr.top && e.clientY <= cr.bottom) {
+                        found = cand;
+                        break;
+                      }
+                    }
                   }
+                  if (found) break;
                 }
                 p = p.parentElement;
               }

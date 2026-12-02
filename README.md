@@ -37,8 +37,11 @@ Khi bạn rê chuột vào bất kỳ hình ảnh hoặc thẻ `<video>` nào đ
 - **Nhận diện chính xác trình phát Video trên mọi website:**
   - Bắt được cả các video player có lớp phủ điều khiển (overlay / click shield) như Video.js, Plyr, JWPlayer, mạng xã hội, trang tin tức và thẻ `<video>` HTML5 thuần.
   - Tự loại bỏ các ảnh/video bị che khuất bởi popup, lightbox, thanh cuộn `overflow: hidden` hoặc poster trùng với video.
-- **Hỗ trợ chuyên sâu cho X (Twitter):**
-  - Chặn bắt dữ liệu GraphQL API (`fetch` / `XMLHttpRequest`) kết hợp đọc React Fiber trong ngữ cảnh `MAIN` world để lấy link MP4 gốc độ nét cao từ `video.twimg.com` và ảnh gốc `name=orig`.
+- **Hỗ trợ chuyên sâu cho mạng xã hội:**
+  - **X (Twitter):** Chặn bắt dữ liệu GraphQL API (`fetch` / `XMLHttpRequest`) kết hợp đọc React Fiber để lấy link MP4 gốc độ nét cao từ `video.twimg.com` và ảnh gốc `name=orig`.
+  - **TikTok (Không Watermark):** Bóc tách `playAddr` / `bitrateInfo` và `imagePost` để tải trực tiếp video MP4 **không logo / không watermark** cùng ảnh slideshow gốc.
+  - **Instagram & Threads:** Hỗ trợ tải ảnh độ phân giải gốc (`image_versions2`), carousel, Reels và video MP4 (`video_versions`) ngay trên feed hoặc trong modal.
+  - **YouTube:** Trích xuất trực tiếp luồng MP4 có tiếng khi khả dụng, kèm tùy chọn tải Thumbnail 4K/HD, sao chép link nhanh hoặc mở Cobalt cho video 1080p/4K dạng phân tách DASH.
 - **Tiện ích đi kèm:**
   - Menu chuột phải (Context Menu): tải nhanh hình ảnh, video hoặc liên kết bất kỳ.
   - Popup cài đặt: bật/tắt riêng cho ảnh hoặc video, chọn 4 góc hiển thị, lọc kích thước ảnh tối thiểu (`80px`, `120px`, `180px`, `250px`), tùy chọn hộp thoại lưu file (`Save As`) và thống kê lượt tải.
@@ -111,7 +114,8 @@ Nếu bạn muốn sử dụng ngay mà không cần chạy script build:
 ├── content/
 │   ├── content.js            # Quét ảnh/video, Shadow DOM Liquid Glass badge & hover lazy-fetch
 │   ├── content.css           # Quy tắc CSS bổ trợ cho content script
-│   └── x-interceptor.js      # MAIN-world interceptor trích xuất MP4 gốc trên X/Twitter
+│   ├── x-interceptor.js      # MAIN-world interceptor trích xuất MP4 gốc trên X/Twitter
+│   └── social-interceptor.js # MAIN-world interceptor cho TikTok (no-watermark), Instagram, Threads & YouTube
 ├── popup/
 │   ├── popup.html            # Giao diện cài đặt & thống kê lượt tải
 │   ├── popup.css             # Giao diện dark UI cho popup

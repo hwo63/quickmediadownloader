@@ -63,6 +63,7 @@ jobs:
           python3 -m json.tool manifest.json >/dev/null
           node --check content/content.js
           node --check content/x-interceptor.js
+          node --check content/social-interceptor.js
           node --check background/service-worker.js
           node --check popup/popup.js
 
